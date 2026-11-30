@@ -1,10 +1,9 @@
 #pragma once
 
+#include "../all_lib/queue.hpp"
+#include "../all_lib/unordered_map.hpp"
+#include "../all_lib/unordered_set.hpp"
 #include "State.hpp"
-#include <queue>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 class BFS {
 public:
@@ -17,9 +16,9 @@ public:
       return result;
     }
 
-    std::queue<State> frontier;
-    std::unordered_set<State, StateHash> frontier_and_explored;
-    std::unordered_map<State, std::pair<State, std::string>, StateHash>
+    all::queue<State> frontier;
+    all::unordered_set<State, StateHash> frontier_and_explored;
+    all::unordered_map<State, std::pair<State, std::string>, StateHash>
         parent_map;
 
     frontier.push(initial_state);

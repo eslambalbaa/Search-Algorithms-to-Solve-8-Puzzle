@@ -1,13 +1,13 @@
 #pragma once
 
+#include "../all_lib/unordered_map.hpp"
+#include "../all_lib/vector.hpp"
 #include "State.hpp"
 #include <cmath>
 #include <cstdint>
 #include <queue>
 #include <sys/stat.h>
-#include <unordered_map>
 #include <utility>
-#include <vector>
 
 enum class Heuristic { MANHATTAN, EUCLIDEAN };
 
@@ -32,10 +32,10 @@ public:
     }
 
     using PQElement = std::pair<double, State>;
-    std::priority_queue<PQElement, std::vector<PQElement>, AStarCompare>
+    std::priority_queue<PQElement, all::vector<PQElement>, AStarCompare>
         frontier;
-    std::unordered_map<State, int, StateHash> g_score;
-    std::unordered_map<State, std::pair<State, std::string>, StateHash>
+    all::unordered_map<State, int, StateHash> g_score;
+    all::unordered_map<State, std::pair<State, std::string>, StateHash>
         parent_map;
 
     g_score[initial_state] = 0;

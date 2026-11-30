@@ -1,12 +1,12 @@
 #pragma once
 
+#include "../all_lib/unordered_map.hpp"
+#include "../all_lib/vector.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
 constexpr uint16_t BOARD_SIZE = 3;
 
@@ -26,8 +26,8 @@ struct State {
     return true;
   }
 
-  std::vector<std::pair<State, std::string>> neighbors() const {
-    std::vector<std::pair<State, std::string>> generated_neighbors;
+  all::vector<std::pair<State, std::string>> neighbors() const {
+    all::vector<std::pair<State, std::string>> generated_neighbors;
 
     uint16_t zero_row = 0;
     uint16_t zero_col = 0;
@@ -100,9 +100,9 @@ struct StateHash {
 };
 
 struct SearchResult {
-  std::vector<std::string> path_to_goal;
+  all::vector<std::string> path_to_goal;
 
-  std::vector<State> state_path;
+  all::vector<State> state_path;
 
   uint64_t cost_of_path = 0;
 
@@ -112,10 +112,10 @@ struct SearchResult {
 
   static SearchResult reconstruct_path(
       State goal_node,
-      const std::unordered_map<State, std::pair<State, std::string>, StateHash>
+      const all::unordered_map<State, std::pair<State, std::string>, StateHash>
           &parent_map,
       SearchResult &result) {
-    std::vector<State> path;
+    all::vector<State> path;
     State curr = goal_node;
 
     while (parent_map.find(curr) != parent_map.end()) {

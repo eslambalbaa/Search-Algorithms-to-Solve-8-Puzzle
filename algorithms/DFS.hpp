@@ -1,12 +1,11 @@
 #pragma once
 
+#include "../all_lib/stack.hpp"
+#include "../all_lib/unordered_map.hpp"
 #include "State.hpp"
 #include <cstdint>
-#include <stack>
 #include <sys/stat.h>
-#include <unordered_map>
 #include <utility>
-#include <vector>
 
 class DFS {
 public:
@@ -20,9 +19,9 @@ public:
       return result;
     }
 
-    std::stack<std::pair<State, int>> frontier;
-    std::unordered_map<State, int, StateHash> explored_depth;
-    std::unordered_map<State, std::pair<State, std::string>, StateHash>
+    all::stack<std::pair<State, int>> frontier;
+    all::unordered_map<State, int, StateHash> explored_depth;
+    all::unordered_map<State, std::pair<State, std::string>, StateHash>
         parent_map;
 
     frontier.push({initial_state, 0});

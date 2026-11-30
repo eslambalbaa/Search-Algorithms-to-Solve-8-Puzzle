@@ -1,6 +1,6 @@
 CXX = g++
-CXXFLAGS = -Wall -Wextra -g3 -O3
-SRCS = $(wildcard *.cpp)
+CXXFLAGS = -Wall -Wextra -std=c++23 -g3 -O3
+SRCS = main.cpp
 OUT_DIR = output
 
 ifeq ($(OS),Windows_NT)

@@ -8,7 +8,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <vector>
 
 enum class Algorithm {
   BFS = 1,
@@ -92,7 +91,7 @@ void export_json(const SearchResult &res, const State &initial_state,
   out.close();
 }
 
-void visualize_path(const std::vector<State> &path) {
+void visualize_path(const all::vector<State> &path) {
   uint32_t n = path.size();
   if (n == 0)
     return;
