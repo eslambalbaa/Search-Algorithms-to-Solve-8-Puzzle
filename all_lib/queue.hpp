@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -60,6 +61,10 @@ template <typename T, typename Allocator = std::allocator<T>> class ring_buffer
         {
             if (!std::is_constant_evaluated())
             {
+                if (n > max_size()) [[unlikely]]
+                {
+                    throw std::length_error("all::ring_buffer allocation exceeds max_size");
+                }
                 void *raw = std::malloc(n * sizeof(T));
                 if (raw == nullptr) [[unlikely]]
                 {
@@ -96,14 +101,12 @@ template <typename T, typename Allocator = std::allocator<T>> class ring_buffer
         }
         if constexpr (!std::is_trivially_destructible_v<T>)
         {
-            const std::size_t mask = cap_ - 1;
             const std::size_t first_len = std::min(size_, cap_ - head_);
             detail::destroy_range(data_ + head_, data_ + head_ + first_len);
             if (first_len < size_)
             {
                 detail::destroy_range(data_, data_ + (size_ - first_len));
             }
-            (void)mask;
         }
         size_ = 0;
         head_ = 0;
@@ -147,6 +150,10 @@ template <typename T, typename Allocator = std::allocator<T>> class ring_buffer
 
     ALL_VECTOR_NOINLINE ALL_VECTOR_COLD constexpr void grow()
     {
+        if (cap_ > max_size() / 2) [[unlikely]]
+        {
+            throw std::length_error("all::ring_buffer capacity exceeds max_size");
+        }
         const std::size_t new_cap = cap_ == 0 ? initial_cap() : cap_ * 2;
         if constexpr (use_c_heap)
         {
@@ -323,15 +330,17 @@ template <typename T, typename Allocator = std::allocator<T>> class ring_buffer
         {
             const std::size_t new_cap = std::max(initial_cap(), std::bit_ceil(other.size_));
             data_ = allocate_buf(new_cap);
+            std::size_t constructed = 0;
             try
             {
-                for (std::size_t i = 0; i < other.size_; ++i)
+                for (; constructed < other.size_; ++constructed)
                 {
-                    std::construct_at(data_ + i, std::move(other[i]));
+                    std::construct_at(data_ + constructed, std::move(other[constructed]));
                 }
             }
             catch (...)
             {
+                detail::destroy_range(data_, data_ + constructed);
                 deallocate_buf(data_, new_cap);
                 data_ = nullptr;
                 throw;
@@ -353,8 +362,25 @@ template <typename T, typename Allocator = std::allocator<T>> class ring_buffer
         {
             return *this;
         }
-        ring_buffer tmp(other, alloc_);
-        swap(tmp);
+        if constexpr (AllocTraits::propagate_on_container_copy_assignment::value)
+        {
+            ring_buffer tmp(other, other.alloc_);
+            destroy_all();
+            deallocate_buf(data_, cap_);
+            alloc_ = other.alloc_;
+            data_ = std::exchange(tmp.data_, nullptr);
+            head_ = std::exchange(tmp.head_, 0);
+            size_ = std::exchange(tmp.size_, 0);
+            cap_ = std::exchange(tmp.cap_, 0);
+        }
+        else
+        {
+            ring_buffer tmp(other, alloc_);
+            std::swap(data_, tmp.data_);
+            std::swap(head_, tmp.head_);
+            std::swap(size_, tmp.size_);
+            std::swap(cap_, tmp.cap_);
+        }
         return *this;
     }
 
@@ -365,16 +391,35 @@ template <typename T, typename Allocator = std::allocator<T>> class ring_buffer
         {
             return *this;
         }
-        destroy_all();
-        deallocate_buf(data_, cap_);
         if constexpr (AllocTraits::propagate_on_container_move_assignment::value)
         {
+            destroy_all();
+            deallocate_buf(data_, cap_);
             alloc_ = std::move(other.alloc_);
+            data_ = std::exchange(other.data_, nullptr);
+            head_ = std::exchange(other.head_, 0);
+            size_ = std::exchange(other.size_, 0);
+            cap_ = std::exchange(other.cap_, 0);
         }
-        data_ = std::exchange(other.data_, nullptr);
-        head_ = std::exchange(other.head_, 0);
-        size_ = std::exchange(other.size_, 0);
-        cap_ = std::exchange(other.cap_, 0);
+        else if (AllocTraits::is_always_equal::value || alloc_ == other.alloc_)
+        {
+            destroy_all();
+            deallocate_buf(data_, cap_);
+            data_ = std::exchange(other.data_, nullptr);
+            head_ = std::exchange(other.head_, 0);
+            size_ = std::exchange(other.size_, 0);
+            cap_ = std::exchange(other.cap_, 0);
+        }
+        else
+        {
+            ring_buffer tmp(std::move(other), alloc_);
+            destroy_all();
+            deallocate_buf(data_, cap_);
+            data_ = std::exchange(tmp.data_, nullptr);
+            head_ = std::exchange(tmp.head_, 0);
+            size_ = std::exchange(tmp.size_, 0);
+            cap_ = std::exchange(tmp.cap_, 0);
+        }
         return *this;
     }
 
@@ -391,6 +436,15 @@ template <typename T, typename Allocator = std::allocator<T>> class ring_buffer
     [[nodiscard]] constexpr size_type size() const noexcept
     {
         return size_;
+    }
+
+    [[nodiscard]] constexpr size_type max_size() const noexcept
+    {
+        const size_type diff_max = static_cast<size_type>(std::numeric_limits<difference_type>::max()) / sizeof(T);
+        const size_type alloc_max = AllocTraits::max_size(alloc_);
+        const size_type lim = diff_max < alloc_max ? diff_max : alloc_max;
+        const size_type max_pow2 = size_type{1} << (std::numeric_limits<size_type>::digits - 2);
+        return lim < max_pow2 ? lim : max_pow2;
     }
 
     [[nodiscard]] constexpr reference operator[](size_type pos) noexcept

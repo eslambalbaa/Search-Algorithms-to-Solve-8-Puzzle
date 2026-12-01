@@ -27,6 +27,10 @@ template <typename Key, typename T, typename Allocator> struct map_swiss_policy
     using value_type = std::pair<const Key, T>;
     using mutable_value_type = std::pair<std::remove_const_t<Key>, T>;
 
+    static constexpr bool is_trivially_relocatable =
+        all::is_trivially_relocatable_v<std::remove_const_t<Key>> && all::is_trivially_relocatable_v<T>;
+    static constexpr bool is_trivially_destructible = std::is_trivially_destructible_v<value_type>;
+
     union slot_type {
         value_type value;
         mutable_value_type mutable_value;
@@ -46,14 +50,14 @@ template <typename Key, typename T, typename Allocator> struct map_swiss_policy
         return s.value.first;
     }
 
-    [[nodiscard]] static std::remove_const_t<key_type> &mutable_key(slot_type &s) noexcept
+    [[nodiscard]] static std::remove_const_t<key_type> &node_key(slot_type &s) noexcept
     {
         return s.mutable_value.first;
     }
 
-    [[nodiscard]] static mapped_type &mapped(slot_type &s) noexcept
+    [[nodiscard]] static mapped_type &node_mapped(slot_type &s) noexcept
     {
-        return s.value.second;
+        return s.mutable_value.second;
     }
 
     [[nodiscard]] static value_type &element(slot_type &s) noexcept
@@ -83,6 +87,45 @@ template <typename Key, typename T, typename Allocator> struct map_swiss_policy
 
     static void move_construct(Allocator &alloc, slot_type *dst, slot_type *src)
     {
+        if constexpr (std::is_nothrow_move_constructible_v<std::remove_const_t<Key>> ||
+                      !std::is_copy_constructible_v<std::remove_const_t<Key>>)
+        {
+            alloc_traits::construct(
+                alloc, std::addressof(dst->value), std::piecewise_construct,
+                std::forward_as_tuple(std::move(const_cast<std::remove_const_t<Key> &>(src->value.first))),
+                std::forward_as_tuple(std::move_if_noexcept(src->value.second)));
+        }
+        else
+        {
+            alloc_traits::construct(alloc, std::addressof(dst->value), std::piecewise_construct,
+                                    std::forward_as_tuple(src->value.first),
+                                    std::forward_as_tuple(std::move_if_noexcept(src->value.second)));
+        }
+    }
+
+    static void construct_node(Allocator &alloc, slot_type *dst, slot_type *src)
+    {
+        if constexpr (std::is_nothrow_move_constructible_v<std::remove_const_t<Key>> ||
+                      !std::is_copy_constructible_v<std::remove_const_t<Key>>)
+        {
+            alloc_traits::construct(alloc, std::addressof(dst->mutable_value),
+                                    std::move(const_cast<std::remove_const_t<Key> &>(src->value.first)),
+                                    std::move_if_noexcept(src->value.second));
+        }
+        else
+        {
+            alloc_traits::construct(alloc, std::addressof(dst->mutable_value), src->value.first,
+                                    std::move_if_noexcept(src->value.second));
+        }
+    }
+
+    static void destroy_node(Allocator &alloc, slot_type *s) noexcept
+    {
+        alloc_traits::destroy(alloc, std::addressof(s->mutable_value));
+    }
+
+    static void construct_from_node(Allocator &alloc, slot_type *dst, slot_type *src)
+    {
         alloc_traits::construct(alloc, std::addressof(dst->value), std::piecewise_construct,
                                 std::forward_as_tuple(std::move_if_noexcept(src->mutable_value.first)),
                                 std::forward_as_tuple(std::move_if_noexcept(src->mutable_value.second)));
@@ -90,7 +133,7 @@ template <typename Key, typename T, typename Allocator> struct map_swiss_policy
 
     static void relocate(Allocator &alloc, slot_type *dst, slot_type *src)
     {
-        if constexpr (all::is_trivially_relocatable_v<std::remove_const_t<Key>> && all::is_trivially_relocatable_v<T>)
+        if constexpr (is_trivially_relocatable)
         {
             std::memcpy(static_cast<void *>(std::addressof(dst->value)),
                         static_cast<const void *>(std::addressof(src->value)), sizeof(value_type));
@@ -136,6 +179,33 @@ class unordered_map
     using node_type = typename table_type::node_type;
     using insert_return_type = typename table_type::insert_return_type;
 
+  private:
+    template <typename K, typename V> std::pair<iterator, bool> emplace_pair_args(K &&k, V &&v)
+    {
+        if constexpr (std::same_as<std::remove_cvref_t<K>, Key>)
+        {
+            return table_.emplace_key_args(k, std::forward<K>(k), std::forward<V>(v));
+        }
+        else
+        {
+            return table_.emplace_generic(std::forward<K>(k), std::forward<V>(v));
+        }
+    }
+
+    template <typename P> std::pair<iterator, bool> emplace_single_arg(P &&p)
+    {
+        using Decayed = std::remove_cvref_t<P>;
+        if constexpr (std::same_as<Decayed, value_type> || std::same_as<Decayed, std::pair<Key, T>>)
+        {
+            return table_.emplace_key_args(p.first, std::forward<P>(p));
+        }
+        else
+        {
+            return table_.emplace_generic(std::forward<P>(p));
+        }
+    }
+
+  public:
     unordered_map() = default;
 
     explicit unordered_map(size_type bucket_count, const Hash &hash = Hash(), const key_equal &equal = key_equal(),
@@ -379,7 +449,18 @@ class unordered_map
 
     template <typename... Args> std::pair<iterator, bool> emplace(Args &&...args)
     {
-        return table_.emplace_generic(std::forward<Args>(args)...);
+        if constexpr (sizeof...(Args) == 2)
+        {
+            return emplace_pair_args(std::forward<Args>(args)...);
+        }
+        else if constexpr (sizeof...(Args) == 1)
+        {
+            return emplace_single_arg(std::forward<Args>(args)...);
+        }
+        else
+        {
+            return table_.emplace_generic(std::forward<Args>(args)...);
+        }
     }
 
     template <typename... Args> iterator emplace_hint(const_iterator, Args &&...args)

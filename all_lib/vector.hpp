@@ -262,8 +262,8 @@ inline int fast_memcmp(const void *lhs, const void *rhs, std::size_t bytes) noex
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
-    #pragma GCC diagnostic push
-    #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
 template <typename T> constexpr void destroy_range(T *first, T *last) noexcept
 {
@@ -278,7 +278,7 @@ template <typename T> constexpr void destroy_range(T *first, T *last) noexcept
     (void)last;
 }
 #if defined(__GNUC__) && !defined(__clang__)
-    #pragma GCC diagnostic pop
+#pragma GCC diagnostic pop
 #endif
 
 struct synth_three_way_t
@@ -1483,18 +1483,21 @@ template <typename T, typename Allocator = std::allocator<T>> class vector
             return data_ + index;
         }
 
-        T temp(std::forward<Args>(args)...);
         T *target = data_ + index;
         if constexpr (is_trivially_relocatable_v<T>)
         {
             if (!std::is_constant_evaluated())
             {
+                alignas(T) std::byte raw[sizeof(T)];
+                T *tmp = reinterpret_cast<T *>(raw);
+                std::construct_at(tmp, std::forward<Args>(args)...);
                 detail::fast_memmove(target + 1, target, static_cast<size_type>(end_ - target) * sizeof(T));
-                std::construct_at(target, std::move(temp));
+                detail::fast_memcpy(target, tmp, sizeof(T));
                 ++end_;
                 return target;
             }
         }
+        T temp(std::forward<Args>(args)...);
         std::construct_at(end_, std::move(*(end_ - 1)));
         ++end_;
         std::move_backward(target, end_ - 2, end_ - 1);
@@ -1572,12 +1575,13 @@ template <typename T, typename Allocator = std::allocator<T>> class vector
 
         if (tail > count)
         {
+            T *old_end = end_;
             for (size_type i = 0; i < count; ++i)
             {
-                std::construct_at(end_ + i, std::move(*(end_ - count + i)));
+                std::construct_at(end_, std::move(*(old_end - count + i)));
+                ++end_;
             }
-            end_ += count;
-            std::move_backward(target, end_ - 2 * count, end_ - count);
+            std::move_backward(target, old_end - count, old_end);
             std::fill_n(target, count, value_copy);
         }
         else
@@ -1587,9 +1591,9 @@ template <typename T, typename Allocator = std::allocator<T>> class vector
             end_ += count - tail;
             for (size_type i = 0; i < tail; ++i)
             {
-                std::construct_at(end_ + i, std::move(target[i]));
+                std::construct_at(end_, std::move(target[i]));
+                ++end_;
             }
-            end_ += tail;
             std::fill(target, old_end, value_copy);
         }
         return target;
@@ -1684,12 +1688,13 @@ template <typename T, typename Allocator = std::allocator<T>> class vector
 
             if (tail > count)
             {
+                T *old_end = end_;
                 for (size_type i = 0; i < count; ++i)
                 {
-                    std::construct_at(end_ + i, std::move(*(end_ - count + i)));
+                    std::construct_at(end_, std::move(*(old_end - count + i)));
+                    ++end_;
                 }
-                end_ += count;
-                std::move_backward(target, end_ - 2 * count, end_ - count);
+                std::move_backward(target, old_end - count, old_end);
                 std::copy(first, last, target);
             }
             else
@@ -1713,9 +1718,9 @@ template <typename T, typename Allocator = std::allocator<T>> class vector
                 end_ += extra;
                 for (size_type i = 0; i < tail; ++i)
                 {
-                    std::construct_at(end_ + i, std::move(target[i]));
+                    std::construct_at(end_, std::move(target[i]));
+                    ++end_;
                 }
-                end_ += tail;
                 std::copy(first, mid, target);
             }
             return target;
@@ -1836,6 +1841,13 @@ template <typename T, typename Allocator = std::allocator<T>> class vector
     {
         static_assert(std::is_trivially_default_constructible_v<T>,
                       "all::uninitialized_t requires trivially default constructible types.");
+        const size_type cur_size = size();
+        if (count < cur_size)
+        {
+            detail::destroy_range(data_ + count, end_);
+            end_ = data_ + count;
+            return;
+        }
         if (count > capacity())
         {
             reallocate_to(calculate_growth(count));

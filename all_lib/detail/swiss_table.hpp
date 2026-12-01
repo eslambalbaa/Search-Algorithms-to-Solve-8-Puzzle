@@ -14,10 +14,18 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#define ALL_SWISS_HAS_SSE2 1
+#else
+#define ALL_SWISS_HAS_SSE2 0
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ALL_SWISS_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -32,8 +40,6 @@
 namespace all::detail
 {
 
-inline constexpr std::size_t kSwissGroupWidth = 8;
-
 enum class ctrl_t : std::int8_t
 {
     kEmpty = -128,  // 0b10000000
@@ -41,39 +47,109 @@ enum class ctrl_t : std::int8_t
     kSentinel = -1, // 0b11111111
 };
 
+#if ALL_SWISS_HAS_SSE2
+inline constexpr std::size_t kSwissGroupWidth = 16;
+
+alignas(16) inline constexpr ctrl_t kEmptySwissGroup[32] = {
+    ctrl_t::kSentinel, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty,
+    ctrl_t::kEmpty,    ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty,
+    ctrl_t::kEmpty,    ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty,
+    ctrl_t::kEmpty,    ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty,
+    ctrl_t::kEmpty,    ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty};
+
+struct swiss_group
+{
+    using mask_type = std::uint32_t;
+    __m128i ctrl;
+
+    ALL_SWISS_ALWAYS_INLINE explicit swiss_group(const ctrl_t *p) noexcept
+        : ctrl(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p)))
+    {
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_h2(std::uint8_t h2) const noexcept
+    {
+        return static_cast<mask_type>(_mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, _mm_set1_epi8(static_cast<char>(h2)))));
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_empty() const noexcept
+    {
+        return static_cast<mask_type>(
+            _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, _mm_set1_epi8(static_cast<char>(ctrl_t::kEmpty)))));
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_empty_or_deleted() const noexcept
+    {
+        return static_cast<mask_type>(
+            _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_set1_epi8(static_cast<char>(ctrl_t::kSentinel)), ctrl)));
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_full() const noexcept
+    {
+        return (~static_cast<mask_type>(_mm_movemask_epi8(ctrl))) & 0xFFFFU;
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE static std::size_t lowest_index(mask_type m) noexcept
+    {
+        return static_cast<std::size_t>(std::countr_zero(m));
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE static mask_type shift_mask_right(mask_type m, std::size_t rem) noexcept
+    {
+        return m >> rem;
+    }
+};
+#else
+inline constexpr std::size_t kSwissGroupWidth = 8;
+
 alignas(8) inline constexpr ctrl_t kEmptySwissGroup[16] = {
     ctrl_t::kSentinel, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty,
     ctrl_t::kEmpty,    ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty,
     ctrl_t::kEmpty,    ctrl_t::kEmpty, ctrl_t::kEmpty, ctrl_t::kEmpty};
 
-[[nodiscard]] ALL_SWISS_ALWAYS_INLINE std::uint64_t load_group_u64(const ctrl_t *p) noexcept
+struct swiss_group
 {
-    std::uint64_t v = 0;
-    std::memcpy(&v, p, 8);
-    return v;
-}
+    using mask_type = std::uint64_t;
+    std::uint64_t ctrl = 0;
 
-[[nodiscard]] ALL_SWISS_ALWAYS_INLINE std::uint64_t match_h2_swar(std::uint64_t group, std::uint8_t h2) noexcept
-{
-    const std::uint64_t pattern = static_cast<std::uint64_t>(h2) * 0x0101010101010101ULL;
-    const std::uint64_t x = group ^ pattern;
-    return (x - 0x0101010101010101ULL) & (~x) & 0x8080808080808080ULL;
-}
+    ALL_SWISS_ALWAYS_INLINE explicit swiss_group(const ctrl_t *p) noexcept
+    {
+        std::memcpy(&ctrl, p, 8);
+    }
 
-[[nodiscard]] ALL_SWISS_ALWAYS_INLINE std::uint64_t match_empty_swar(std::uint64_t group) noexcept
-{
-    return group & (~(group << 1)) & 0x8080808080808080ULL;
-}
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_h2(std::uint8_t h2) const noexcept
+    {
+        const std::uint64_t pattern = static_cast<std::uint64_t>(h2) * 0x0101010101010101ULL;
+        const std::uint64_t x = ctrl ^ pattern;
+        return (x - 0x0101010101010101ULL) & (~x) & 0x8080808080808080ULL;
+    }
 
-[[nodiscard]] ALL_SWISS_ALWAYS_INLINE std::uint64_t match_empty_or_deleted_swar(std::uint64_t group) noexcept
-{
-    return group & (~(group << 7)) & 0x8080808080808080ULL;
-}
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_empty() const noexcept
+    {
+        return ctrl & (~(ctrl << 1)) & 0x8080808080808080ULL;
+    }
 
-[[nodiscard]] ALL_SWISS_ALWAYS_INLINE std::uint64_t match_full_swar(std::uint64_t group) noexcept
-{
-    return (~group) & 0x8080808080808080ULL;
-}
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_empty_or_deleted() const noexcept
+    {
+        return ctrl & (~(ctrl << 7)) & 0x8080808080808080ULL;
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE mask_type match_full() const noexcept
+    {
+        return (~ctrl) & 0x8080808080808080ULL;
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE static std::size_t lowest_index(mask_type m) noexcept
+    {
+        return static_cast<std::size_t>(std::countr_zero(m) >> 3);
+    }
+
+    [[nodiscard]] ALL_SWISS_ALWAYS_INLINE static mask_type shift_mask_right(mask_type m, std::size_t rem) noexcept
+    {
+        return m >> (rem * 8);
+    }
+};
+#endif
 
 [[nodiscard]] ALL_SWISS_ALWAYS_INLINE std::uint8_t extract_h2(std::size_t hash) noexcept
 {
@@ -118,7 +194,7 @@ template <typename Policy, typename Allocator> class swiss_node_handle
     };
 
     slot_type *ptr_ = nullptr;
-    [[no_unique_address]] Allocator alloc_{};
+    std::optional<Allocator> alloc_{};
 
     using node_alloc_t = typename alloc_traits::template rebind_alloc<storage_type>;
     using node_alloc_traits = std::allocator_traits<node_alloc_t>;
@@ -127,10 +203,11 @@ template <typename Policy, typename Allocator> class swiss_node_handle
     {
         if (ptr_ != nullptr)
         {
-            Policy::destroy(alloc_, ptr_);
-            node_alloc_t na(alloc_);
+            Policy::destroy_node(*alloc_, ptr_);
+            node_alloc_t na(*alloc_);
             node_alloc_traits::deallocate(na, reinterpret_cast<storage_type *>(ptr_), 1);
             ptr_ = nullptr;
+            alloc_.reset();
         }
     }
 
@@ -146,6 +223,7 @@ template <typename Policy, typename Allocator> class swiss_node_handle
     swiss_node_handle(swiss_node_handle &&other) noexcept
         : ptr_(std::exchange(other.ptr_, nullptr)), alloc_(std::move(other.alloc_))
     {
+        other.alloc_.reset();
     }
 
     swiss_node_handle(const swiss_node_handle &) = delete;
@@ -157,11 +235,12 @@ template <typename Policy, typename Allocator> class swiss_node_handle
         if (this != &other)
         {
             destroy_and_deallocate();
-            if constexpr (alloc_traits::propagate_on_container_move_assignment::value)
+            if (other.ptr_ != nullptr)
             {
-                alloc_ = std::move(other.alloc_);
+                alloc_.emplace(std::move(*other.alloc_));
+                ptr_ = std::exchange(other.ptr_, nullptr);
+                other.alloc_.reset();
             }
-            ptr_ = std::exchange(other.ptr_, nullptr);
         }
         return *this;
     }
@@ -183,35 +262,55 @@ template <typename Policy, typename Allocator> class swiss_node_handle
 
     [[nodiscard]] allocator_type get_allocator() const
     {
-        return alloc_;
+        return *alloc_;
     }
 
     [[nodiscard]] decltype(auto) key() const
     {
-        return Policy::mutable_key(*ptr_);
+        return Policy::node_key(*ptr_);
     }
 
     template <typename P = Policy>
         requires(!std::same_as<typename P::mapped_type, void>)
     [[nodiscard]] typename P::mapped_type &mapped() const
     {
-        return Policy::mapped(*ptr_);
+        return Policy::node_mapped(*ptr_);
     }
 
     template <typename P = Policy>
         requires std::same_as<typename P::mapped_type, void>
     [[nodiscard]] value_type &value() const
     {
-        return Policy::element(*ptr_);
+        return Policy::node_key(*ptr_);
     }
 
     void swap(swiss_node_handle &other) noexcept(alloc_traits::propagate_on_container_swap::value ||
                                                  alloc_traits::is_always_equal::value)
     {
-        std::swap(ptr_, other.ptr_);
+        using std::swap;
+        swap(ptr_, other.ptr_);
         if constexpr (alloc_traits::propagate_on_container_swap::value)
         {
-            std::swap(alloc_, other.alloc_);
+            swap(alloc_, other.alloc_);
+        }
+        else if (alloc_.has_value() != other.alloc_.has_value() ||
+                 (alloc_.has_value() && !(*alloc_ == *other.alloc_)))
+        {
+            std::optional<Allocator> tmp;
+            if (alloc_.has_value())
+            {
+                tmp.emplace(std::move(*alloc_));
+            }
+            alloc_.reset();
+            if (other.alloc_.has_value())
+            {
+                alloc_.emplace(std::move(*other.alloc_));
+            }
+            other.alloc_.reset();
+            if (tmp.has_value())
+            {
+                other.alloc_.emplace(std::move(*tmp));
+            }
         }
     }
 
@@ -242,8 +341,8 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
   private:
     using alloc_traits = std::allocator_traits<Allocator>;
 
-    static constexpr std::size_t kBackingAlign = alignof(slot_type) > alignof(std::uint64_t) ? alignof(slot_type)
-                                                                                             : alignof(std::uint64_t);
+    static constexpr std::size_t kBackingAlign =
+        alignof(slot_type) > kSwissGroupWidth ? alignof(slot_type) : kSwissGroupWidth;
 
     struct alignas(kBackingAlign) backing_chunk
     {
@@ -270,13 +369,31 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
 
     [[nodiscard]] static constexpr size_type backing_bytes(size_type cap) noexcept
     {
-        const size_type ctrl_bytes = align_up(cap + 8, alignof(slot_type));
+        const size_type ctrl_bytes = align_up(cap + kSwissGroupWidth, alignof(slot_type));
         return ctrl_bytes + cap * sizeof(slot_type);
     }
 
     [[nodiscard]] static constexpr size_type backing_chunk_count(size_type cap) noexcept
     {
         return (backing_bytes(cap) + kBackingAlign - 1) / kBackingAlign;
+    }
+
+    [[nodiscard]] size_type max_capacity() const noexcept
+    {
+        const chunk_alloc_t ca(alloc_);
+        const size_type max_chunks = chunk_alloc_traits::max_size(ca);
+        const size_type max_bytes = max_chunks > ((std::numeric_limits<size_type>::max)() / kBackingAlign)
+                                        ? (std::numeric_limits<size_type>::max)()
+                                        : max_chunks * kBackingAlign;
+        const size_type overhead = kSwissGroupWidth + alignof(slot_type) + kBackingAlign;
+        if (max_bytes <= overhead)
+        {
+            return 0;
+        }
+        const size_type raw_cap = (max_bytes - overhead) / (sizeof(slot_type) + 1);
+        const size_type max_pow2 = size_type{1} << (std::numeric_limits<size_type>::digits - 2);
+        const size_type capped = (std::min)(raw_cap, max_pow2);
+        return capped < kSwissGroupWidth ? 0 : std::bit_floor(capped);
     }
 
     [[nodiscard]] constexpr size_type compute_max_load(size_type cap) const noexcept
@@ -298,11 +415,16 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         return lim;
     }
 
-    [[nodiscard]] static constexpr size_type normalize_capacity(size_type min_cap) noexcept
+    [[nodiscard]] size_type normalize_capacity(size_type min_cap) const
     {
         if (min_cap == 0)
         {
             return 0;
+        }
+        const size_type limit = max_capacity();
+        if (min_cap > limit)
+        {
+            throw std::length_error("all::swiss_table: requested capacity exceeds max_size()");
         }
         if (min_cap <= kSwissGroupWidth)
         {
@@ -311,13 +433,26 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         return std::bit_ceil(min_cap);
     }
 
-    [[nodiscard]] size_type min_cap_for_elements(size_type count) const noexcept
+    [[nodiscard]] size_type min_cap_for_elements(size_type count) const
     {
         if (count == 0)
         {
             return 0;
         }
+        if (count > max_size())
+        {
+            throw std::length_error("all::swiss_table: requested size exceeds max_size()");
+        }
         const double needed = static_cast<double>(count) / static_cast<double>(max_load_factor_);
+        const size_type limit = max_capacity();
+        if (needed >= static_cast<double>(limit))
+        {
+            if (compute_max_load(limit) >= count)
+            {
+                return limit;
+            }
+            throw std::length_error("all::swiss_table: requested size exceeds max_size()");
+        }
         size_type c = static_cast<size_type>(needed);
         if (static_cast<double>(c) * static_cast<double>(max_load_factor_) < static_cast<double>(count))
         {
@@ -337,11 +472,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         backing_chunk *mem = chunk_alloc_traits::allocate(ca, nchunks);
         auto *raw = reinterpret_cast<std::byte *>(mem);
         ctrl_ = reinterpret_cast<ctrl_t *>(raw);
-        const size_type ctrl_bytes = align_up(cap + 8, alignof(slot_type));
+        const size_type ctrl_bytes = align_up(cap + kSwissGroupWidth, alignof(slot_type));
         slots_ = reinterpret_cast<slot_type *>(raw + ctrl_bytes);
         std::memset(ctrl_, static_cast<unsigned char>(ctrl_t::kEmpty), cap);
-        ctrl_[cap] = ctrl_t::kSentinel;
-        std::memset(ctrl_ + cap + 1, static_cast<unsigned char>(ctrl_t::kSentinel), 7);
+        std::memset(ctrl_ + cap, static_cast<unsigned char>(ctrl_t::kSentinel), kSwissGroupWidth);
         capacity_ = cap;
         size_ = 0;
         growth_left_ = compute_max_load(cap);
@@ -362,25 +496,30 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         growth_left_ = 0;
     }
 
+    void destroy_slots_in(ctrl_t *c, slot_type *s, size_type cap) noexcept
+    {
+        if constexpr (!Policy::is_trivially_destructible)
+        {
+            for (size_type base = 0; base < cap; base += kSwissGroupWidth)
+            {
+                auto full = swiss_group(c + base).match_full();
+                while (full != 0)
+                {
+                    const size_type idx = base + swiss_group::lowest_index(full);
+                    Policy::destroy(alloc_, s + idx);
+                    full &= full - 1;
+                }
+            }
+        }
+    }
+
     void destroy_slots() noexcept
     {
         if (size_ == 0 || capacity_ == 0)
         {
             return;
         }
-        if constexpr (!std::is_trivially_destructible_v<slot_type>)
-        {
-            for (size_type base = 0; base < capacity_; base += kSwissGroupWidth)
-            {
-                std::uint64_t full = match_full_swar(load_group_u64(ctrl_ + base));
-                while (full != 0)
-                {
-                    const size_type idx = base + static_cast<size_type>(std::countr_zero(full) >> 3);
-                    Policy::destroy(alloc_, slots_ + idx);
-                    full &= full - 1;
-                }
-            }
-        }
+        destroy_slots_in(ctrl_, slots_, capacity_);
         size_ = 0;
     }
 
@@ -410,18 +549,18 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         for (;;)
         {
             const size_type base = group * kSwissGroupWidth;
-            const std::uint64_t g = load_group_u64(ctrl_ + base);
-            std::uint64_t m = match_h2_swar(g, h2);
+            const swiss_group g(ctrl_ + base);
+            auto m = g.match_h2(h2);
             while (m != 0)
             {
-                const size_type idx = base + static_cast<size_type>(std::countr_zero(m) >> 3);
+                const size_type idx = base + swiss_group::lowest_index(m);
                 if (ALL_SWISS_LIKELY(eq_(Policy::key(slots_[idx]), k)))
                 {
                     return {idx, true};
                 }
                 m &= m - 1;
             }
-            if (ALL_SWISS_LIKELY(match_empty_swar(g) != 0))
+            if (ALL_SWISS_LIKELY(g.match_empty() != 0))
             {
                 return {capacity_, false};
             }
@@ -442,11 +581,11 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         for (;;)
         {
             const size_type base = group * kSwissGroupWidth;
-            const std::uint64_t g = load_group_u64(ctrl_ + base);
-            std::uint64_t m = match_h2_swar(g, h2);
+            const swiss_group g(ctrl_ + base);
+            auto m = g.match_h2(h2);
             while (m != 0)
             {
-                const size_type idx = base + static_cast<size_type>(std::countr_zero(m) >> 3);
+                const size_type idx = base + swiss_group::lowest_index(m);
                 if (ALL_SWISS_LIKELY(eq_(Policy::key(slots_[idx]), k)))
                 {
                     already_exists = true;
@@ -456,10 +595,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
             }
             if (first_deleted == capacity_)
             {
-                const std::uint64_t avail = match_empty_or_deleted_swar(g);
+                const auto avail = g.match_empty_or_deleted();
                 if (avail != 0)
                 {
-                    const size_type cand = base + static_cast<size_type>(std::countr_zero(avail) >> 3);
+                    const size_type cand = base + swiss_group::lowest_index(avail);
                     if (ctrl_[cand] == ctrl_t::kEmpty)
                     {
                         already_exists = false;
@@ -468,15 +607,15 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
                     first_deleted = cand;
                 }
             }
-            if (match_empty_swar(g) != 0)
+            const auto empty_m = g.match_empty();
+            if (empty_m != 0)
             {
                 already_exists = false;
                 if (first_deleted != capacity_)
                 {
                     return first_deleted;
                 }
-                const std::uint64_t empty_m = match_empty_swar(g);
-                return base + static_cast<size_type>(std::countr_zero(empty_m) >> 3);
+                return base + swiss_group::lowest_index(empty_m);
             }
             ++step;
             group = (group + step) & group_mask;
@@ -493,11 +632,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         for (;;)
         {
             const size_type base = group * kSwissGroupWidth;
-            const std::uint64_t g = load_group_u64(ctrl_ + base);
-            const std::uint64_t empty_m = match_empty_swar(g);
+            const auto empty_m = swiss_group(ctrl_ + base).match_empty();
             if (empty_m != 0)
             {
-                return base + static_cast<size_type>(std::countr_zero(empty_m) >> 3);
+                return base + swiss_group::lowest_index(empty_m);
             }
             ++step;
             group = (group + step) & group_mask;
@@ -517,39 +655,78 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         slot_type *old_slots = slots_;
         const size_type old_cap = capacity_;
         const size_type old_size = size_;
+        const size_type old_growth_left = growth_left_;
 
         allocate_table(new_cap);
 
         if (old_size > 0)
         {
-            try
+            if constexpr (Policy::is_trivially_relocatable)
             {
-                for (size_type base = 0; base < old_cap; base += kSwissGroupWidth)
+                try
                 {
-                    std::uint64_t full = match_full_swar(load_group_u64(old_ctrl + base));
-                    while (full != 0)
+                    for (size_type base = 0; base < old_cap; base += kSwissGroupWidth)
                     {
-                        const size_type old_idx = base + static_cast<size_type>(std::countr_zero(full) >> 3);
-                        const size_type h = compute_hash(Policy::key(old_slots[old_idx]));
-                        const size_type new_idx = find_empty_slot_for_rehash(h);
-                        Policy::relocate(alloc_, slots_ + new_idx, old_slots + old_idx);
-                        ctrl_[new_idx] = static_cast<ctrl_t>(extract_h2(h));
-                        ++size_;
-                        --growth_left_;
-                        full &= full - 1;
+                        auto full = swiss_group(old_ctrl + base).match_full();
+                        while (full != 0)
+                        {
+                            const size_type old_idx = base + swiss_group::lowest_index(full);
+                            const size_type h = compute_hash(Policy::key(old_slots[old_idx]));
+                            const size_type new_idx = find_empty_slot_for_rehash(h);
+                            Policy::relocate(alloc_, slots_ + new_idx, old_slots + old_idx);
+                            ctrl_[new_idx] = static_cast<ctrl_t>(extract_h2(h));
+                            ++size_;
+                            --growth_left_;
+                            full &= full - 1;
+                        }
                     }
                 }
+                catch (...)
+                {
+                    // For trivially relocatable types, relocate only bit-copied into slots_,
+                    // so old_slots still holds all live elements. Do NOT destroy slots_!
+                    deallocate_table();
+                    ctrl_ = old_ctrl;
+                    slots_ = old_slots;
+                    capacity_ = old_cap;
+                    size_ = old_size;
+                    growth_left_ = old_growth_left;
+                    throw;
+                }
             }
-            catch (...)
+            else
             {
-                destroy_slots();
-                deallocate_table();
-                ctrl_ = old_ctrl;
-                slots_ = old_slots;
-                capacity_ = old_cap;
-                size_ = old_size;
-                growth_left_ = 0;
-                throw;
+                try
+                {
+                    for (size_type base = 0; base < old_cap; base += kSwissGroupWidth)
+                    {
+                        auto full = swiss_group(old_ctrl + base).match_full();
+                        while (full != 0)
+                        {
+                            const size_type old_idx = base + swiss_group::lowest_index(full);
+                            const size_type h = compute_hash(Policy::key(old_slots[old_idx]));
+                            const size_type new_idx = find_empty_slot_for_rehash(h);
+                            Policy::move_construct(alloc_, slots_ + new_idx, old_slots + old_idx);
+                            ctrl_[new_idx] = static_cast<ctrl_t>(extract_h2(h));
+                            ++size_;
+                            --growth_left_;
+                            full &= full - 1;
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    // Destroy newly constructed slots; old_slots was never destroyed so no double-destroy.
+                    destroy_slots();
+                    deallocate_table();
+                    ctrl_ = old_ctrl;
+                    slots_ = old_slots;
+                    capacity_ = old_cap;
+                    size_ = old_size;
+                    growth_left_ = old_growth_left;
+                    throw;
+                }
+                destroy_slots_in(old_ctrl, old_slots, old_cap);
             }
         }
 
@@ -569,8 +746,16 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
             return;
         }
         // Drop tombstones in-place if load is <= 50%, otherwise double capacity.
-        const size_type next_cap = (size_ <= capacity_ / 2) ? capacity_ : capacity_ * 2;
-        rehash_impl(next_cap);
+        if (size_ <= capacity_ / 2)
+        {
+            rehash_impl(capacity_);
+            return;
+        }
+        if (capacity_ > max_capacity() / 2)
+        {
+            throw std::length_error("all::swiss_table: capacity overflow");
+        }
+        rehash_impl(capacity_ * 2);
     }
 
     void erase_slot(size_type idx) noexcept
@@ -578,8 +763,7 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         Policy::destroy(alloc_, slots_ + idx);
         --size_;
         const size_type group_base = idx & ~(kSwissGroupWidth - 1);
-        const std::uint64_t g = load_group_u64(ctrl_ + group_base);
-        if (match_empty_swar(g) != 0)
+        if (swiss_group(ctrl_ + group_base).match_empty() != 0)
         {
             ctrl_[idx] = ctrl_t::kEmpty;
             ++growth_left_;
@@ -614,14 +798,14 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
                 return;
             }
             const auto addr = reinterpret_cast<std::uintptr_t>(ctrl_);
-            const std::size_t rem = static_cast<std::size_t>(addr & 7U);
+            const std::size_t rem = static_cast<std::size_t>(addr & (kSwissGroupWidth - 1));
             if (rem != 0)
             {
                 const ctrl_t *aligned = ctrl_ - rem;
-                const std::uint64_t full = match_full_swar(load_group_u64(aligned)) >> (rem * 8);
+                const auto full = swiss_group::shift_mask_right(swiss_group(aligned).match_full(), rem);
                 if (full != 0)
                 {
-                    const std::size_t step = static_cast<std::size_t>(std::countr_zero(full) >> 3);
+                    const std::size_t step = swiss_group::lowest_index(full);
                     ctrl_ += step;
                     slot_ += step;
                     return;
@@ -637,10 +821,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
                 {
                     return;
                 }
-                const std::uint64_t full = match_full_swar(load_group_u64(ctrl_));
+                const auto full = swiss_group(ctrl_).match_full();
                 if (full != 0)
                 {
-                    const std::size_t step = static_cast<std::size_t>(std::countr_zero(full) >> 3);
+                    const std::size_t step = swiss_group::lowest_index(full);
                     ctrl_ += step;
                     slot_ += step;
                     return;
@@ -809,10 +993,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
             {
                 for (size_type base = 0; base < other.capacity_; base += kSwissGroupWidth)
                 {
-                    std::uint64_t full = match_full_swar(load_group_u64(other.ctrl_ + base));
+                    auto full = swiss_group(other.ctrl_ + base).match_full();
                     while (full != 0)
                     {
-                        const size_type idx = base + static_cast<size_type>(std::countr_zero(full) >> 3);
+                        const size_type idx = base + swiss_group::lowest_index(full);
                         Policy::copy_construct(alloc_, slots_ + idx, other.slots_ + idx);
                         ctrl_[idx] = other.ctrl_[idx];
                         ++size_;
@@ -866,10 +1050,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
             {
                 for (size_type base = 0; base < other.capacity_; base += kSwissGroupWidth)
                 {
-                    std::uint64_t full = match_full_swar(load_group_u64(other.ctrl_ + base));
+                    auto full = swiss_group(other.ctrl_ + base).match_full();
                     while (full != 0)
                     {
-                        const size_type old_idx = base + static_cast<size_type>(std::countr_zero(full) >> 3);
+                        const size_type old_idx = base + swiss_group::lowest_index(full);
                         const size_type h = compute_hash(Policy::key(other.slots_[old_idx]));
                         const size_type new_idx = find_empty_slot_for_rehash(h);
                         Policy::move_construct(alloc_, slots_ + new_idx, other.slots_ + old_idx);
@@ -923,10 +1107,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
             }
             for (size_type base = 0; base < other.capacity_; base += kSwissGroupWidth)
             {
-                std::uint64_t full = match_full_swar(load_group_u64(other.ctrl_ + base));
+                auto full = swiss_group(other.ctrl_ + base).match_full();
                 while (full != 0)
                 {
-                    const size_type idx = base + static_cast<size_type>(std::countr_zero(full) >> 3);
+                    const size_type idx = base + swiss_group::lowest_index(full);
                     const size_type h = compute_hash(Policy::key(other.slots_[idx]));
                     const size_type dst = find_empty_slot_for_rehash(h);
                     Policy::copy_construct(alloc_, slots_ + dst, other.slots_ + idx);
@@ -1001,10 +1185,10 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
                 }
                 for (size_type base = 0; base < other.capacity_; base += kSwissGroupWidth)
                 {
-                    std::uint64_t full = match_full_swar(load_group_u64(other.ctrl_ + base));
+                    auto full = swiss_group(other.ctrl_ + base).match_full();
                     while (full != 0)
                     {
-                        const size_type old_idx = base + static_cast<size_type>(std::countr_zero(full) >> 3);
+                        const size_type old_idx = base + swiss_group::lowest_index(full);
                         const size_type h = compute_hash(Policy::key(other.slots_[old_idx]));
                         const size_type dst = find_empty_slot_for_rehash(h);
                         Policy::move_construct(alloc_, slots_ + dst, other.slots_ + old_idx);
@@ -1066,7 +1250,7 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
 
     [[nodiscard]] size_type max_size() const noexcept
     {
-        return (std::numeric_limits<size_type>::max)() / (sizeof(slot_type) + 2);
+        return compute_max_load(max_capacity());
     }
 
     void clear() noexcept
@@ -1281,7 +1465,7 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         auto *dst = reinterpret_cast<slot_type *>(mem);
         try
         {
-            Policy::move_construct(alloc_, dst, slots_ + idx);
+            Policy::construct_node(alloc_, dst, slots_ + idx);
         }
         catch (...)
         {
@@ -1308,7 +1492,7 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
         {
             return {end(), false, node_type{}};
         }
-        const key_type &k = Policy::key(*nh.ptr_);
+        const key_type &k = Policy::node_key(*nh.ptr_);
         const size_type h = compute_hash(k);
         if (capacity_ == 0)
         {
@@ -1326,7 +1510,7 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
             idx = find_empty_slot_for_rehash(h);
         }
         const bool was_empty = (ctrl_[idx] == ctrl_t::kEmpty);
-        Policy::move_construct(alloc_, slots_ + idx, nh.ptr_);
+        Policy::construct_from_node(alloc_, slots_ + idx, nh.ptr_);
         ctrl_[idx] = static_cast<ctrl_t>(extract_h2(h));
         ++size_;
         if (was_empty)
@@ -1390,7 +1574,7 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
 
     [[nodiscard]] size_type max_bucket_count() const noexcept
     {
-        return max_size();
+        return max_capacity();
     }
 
     [[nodiscard]] size_type bucket_size(size_type n) const noexcept
@@ -1481,8 +1665,7 @@ template <typename Policy, typename Hash, typename KeyEqual, typename Allocator>
                 size_type empty_count = 0;
                 for (size_type base = 0; base < capacity_; base += kSwissGroupWidth)
                 {
-                    empty_count +=
-                        static_cast<size_type>(std::popcount(match_empty_swar(load_group_u64(ctrl_ + base))));
+                    empty_count += static_cast<size_type>(std::popcount(swiss_group(ctrl_ + base).match_empty()));
                 }
                 const size_type used_including_deleted = capacity_ - empty_count;
                 growth_left_ = new_max > used_including_deleted ? (new_max - used_including_deleted) : 0;

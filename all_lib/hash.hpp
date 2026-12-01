@@ -172,7 +172,7 @@ template <> struct hash<std::nullptr_t>
 
     [[nodiscard]] constexpr std::size_t operator()(std::nullptr_t) const noexcept
     {
-        return static_cast<std::size_t>(0x9e3779b97f4a7c15ULL);
+        return 0x9e3779b97f4a7c15ULL;
     }
 };
 
@@ -207,7 +207,8 @@ template <typename T> struct hash<T, std::enable_if_t<std::is_floating_point_v<T
         }
         else
         {
-            return static_cast<std::size_t>(detail::hash_bytes(&v, sizeof(T)));
+            // Avoid reading uninitialized padding bytes in 80-bit extended-precision long double.
+            return static_cast<std::size_t>(detail::avalanche64(static_cast<std::uint64_t>(std::hash<T>{}(v))));
         }
     }
 };

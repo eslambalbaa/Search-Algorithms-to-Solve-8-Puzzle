@@ -24,6 +24,9 @@ template <typename Key, typename Allocator> struct set_swiss_policy
     using mapped_type = void;
     using value_type = Key;
 
+    static constexpr bool is_trivially_relocatable = all::is_trivially_relocatable_v<Key>;
+    static constexpr bool is_trivially_destructible = std::is_trivially_destructible_v<value_type>;
+
     union slot_type {
         value_type value;
 
@@ -42,7 +45,7 @@ template <typename Key, typename Allocator> struct set_swiss_policy
         return s.value;
     }
 
-    [[nodiscard]] static key_type &mutable_key(slot_type &s) noexcept
+    [[nodiscard]] static key_type &node_key(slot_type &s) noexcept
     {
         return s.value;
     }
@@ -77,9 +80,24 @@ template <typename Key, typename Allocator> struct set_swiss_policy
         alloc_traits::construct(alloc, std::addressof(dst->value), std::move_if_noexcept(src->value));
     }
 
+    static void construct_node(Allocator &alloc, slot_type *dst, slot_type *src)
+    {
+        move_construct(alloc, dst, src);
+    }
+
+    static void destroy_node(Allocator &alloc, slot_type *s) noexcept
+    {
+        destroy(alloc, s);
+    }
+
+    static void construct_from_node(Allocator &alloc, slot_type *dst, slot_type *src)
+    {
+        move_construct(alloc, dst, src);
+    }
+
     static void relocate(Allocator &alloc, slot_type *dst, slot_type *src)
     {
-        if constexpr (all::is_trivially_relocatable_v<Key>)
+        if constexpr (is_trivially_relocatable)
         {
             std::memcpy(static_cast<void *>(std::addressof(dst->value)),
                         static_cast<const void *>(std::addressof(src->value)), sizeof(value_type));
@@ -130,6 +148,22 @@ class unordered_set
         node_type node;
     };
 
+  private:
+    template <typename Arg> std::pair<iterator, bool> emplace_single_arg(Arg &&arg)
+    {
+        if constexpr (std::same_as<std::remove_cvref_t<Arg>, Key>)
+        {
+            auto res = table_.emplace_key_args(arg, std::forward<Arg>(arg));
+            return {const_iterator(res.first), res.second};
+        }
+        else
+        {
+            auto res = table_.emplace_generic(std::forward<Arg>(arg));
+            return {const_iterator(res.first), res.second};
+        }
+    }
+
+  public:
     unordered_set() = default;
 
     explicit unordered_set(size_type bucket_count, const Hash &hash = Hash(), const key_equal &equal = key_equal(),
@@ -330,8 +364,15 @@ class unordered_set
 
     template <typename... Args> std::pair<iterator, bool> emplace(Args &&...args)
     {
-        auto res = table_.emplace_generic(std::forward<Args>(args)...);
-        return {const_iterator(res.first), res.second};
+        if constexpr (sizeof...(Args) == 1)
+        {
+            return emplace_single_arg(std::forward<Args>(args)...);
+        }
+        else
+        {
+            auto res = table_.emplace_generic(std::forward<Args>(args)...);
+            return {const_iterator(res.first), res.second};
+        }
     }
 
     template <typename... Args> iterator emplace_hint(const_iterator, Args &&...args)
